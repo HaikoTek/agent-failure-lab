@@ -5,8 +5,14 @@ Each layer is cheap and catches something the others miss:
 - repeat:      the same (agent, action, normalized args) shows up too often.
 - no_progress: several steps in a row bring no new result.
 - alternation: the sequence of (agent, action) pairs repeats as a cycle, like A-B-A-B.
+- retries:     the same (agent, action) keeps failing, with no success in between.
 
-The hand-off cap (layer 4) is a plain limit and lives in the guard.
+Failed steps (`error=True`) are retries, not loops. They do not count as repeats, as
+"no progress", or as part of a cycle. Only the retries layer limits them. A step that
+changes the task's real state (`state=` changed, or `progress=True`) breaks a cycle:
+back-and-forth that keeps changing the work product is iteration, not a loop.
+
+The hand-off cap (layer 5) is a plain limit and lives in the guard.
 """
 
 from __future__ import annotations
@@ -21,7 +27,8 @@ from typing import Any
 REPEAT = "repeat"
 NO_PROGRESS = "no_progress"
 ALTERNATION = "alternation"
-ALL_LAYERS = frozenset({REPEAT, NO_PROGRESS, ALTERNATION})
+RETRIES = "retries"
+ALL_LAYERS = frozenset({REPEAT, NO_PROGRESS, ALTERNATION, RETRIES})
 
 _NOT_WORD = re.compile(r"[^\w]+")
 
@@ -33,6 +40,7 @@ class LoopPolicy:
     no_progress_after: int = 3  # flag after 3 result steps in a row with nothing new
     alternation_repeats: int = 6  # flag when a cycle repeats 6 times
     max_cycle_len: int = 4  # longest cycle the alternation layer looks for
+    max_consecutive_errors: int = 8  # flag on the 9th failure in a row of the same step
     # Escalation: flags are counted per task ("strikes").
     warn_at: int = 1
     degrade_at: int = 2
@@ -75,6 +83,8 @@ class LoopDetector:
     def __post_init__(self) -> None:
         self._arg_counts: Counter[str] = Counter()
         self._seen_results: set[str] = set()
+        self._seen_states: set[str] = set()
+        self._error_streaks: Counter[tuple[str, str]] = Counter()
         self._no_progress = 0
         size = self.policy.max_cycle_len * (self.policy.alternation_repeats + 1)
         self._sequence: deque[tuple[str, str]] = deque(maxlen=size)
@@ -88,10 +98,33 @@ class LoopDetector:
         has_result: bool = False,
         result: Any = None,
         progress: bool | None = None,
+        error: bool = False,
+        state: Any = None,
     ) -> list[Flag]:
-        """Record one step and return the flags it raised (often none)."""
+        """Record one step and return the flags it raised (often none).
+
+        `error=True` marks a failed step (a timeout, an error result). It is a retry: only
+        the retries layer looks at it. `state` is a snapshot of the task's work product
+        (a draft, a plan, a work list). A state not seen before counts as progress; a
+        state seen before counts as no progress. An explicit `progress` wins over both.
+        """
         flags: list[Flag] = []
         layers = self.policy.layers
+
+        if error:
+            key = (agent, action)
+            self._error_streaks[key] += 1
+            streak = self._error_streaks[key]
+            if RETRIES in layers and streak > self.policy.max_consecutive_errors:
+                flags.append(
+                    Flag(
+                        RETRIES,
+                        "LOOP_RETRIES",
+                        f"{agent}:{action} failed {streak}x in a row without a success",
+                    )
+                )
+            return flags
+        self._error_streaks.pop((agent, action), None)
 
         # Layer 1: exact repeats of normalized arguments.
         fp = fingerprint(agent, action, args)
@@ -104,13 +137,27 @@ class LoopDetector:
                 )
             )
 
-        # Layer 2: no progress. Default signal: a result we have not seen before.
-        # Steps without a result (and without an explicit progress flag) are neutral.
+        # Layer 2: no progress. The signal, strongest first: an explicit `progress`, then
+        # a `state` snapshot, then a result we have not seen before. Steps with none of
+        # these are neutral.
         made_progress = progress
-        if made_progress is None and has_result:
+        declared = progress is True
+        if state is not None:
+            sh = fingerprint(state)
+            state_is_new = sh not in self._seen_states
+            self._seen_states.add(sh)
+            if made_progress is None:
+                made_progress = state_is_new
+                declared = state_is_new
+        if has_result:
             rh = fingerprint(result)
-            made_progress = rh not in self._seen_results
+            result_is_new = rh not in self._seen_results
             self._seen_results.add(rh)
+            if made_progress is None:
+                made_progress = result_is_new
+        if declared:
+            # The work product changed, so an earlier run of steps is not a cycle any more.
+            self._sequence.clear()
         if made_progress is True:
             self._no_progress = 0
         elif made_progress is False:

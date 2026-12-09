@@ -3,7 +3,7 @@
 from .decisions import Action, BudgetExceeded, Code, Decision, Halt, Killed, Ladder, LoopDetected
 from .guard import Budget, BudgetGuard, LadderPolicy, Reservation, Task
 from .killswitch import GLOBAL, InMemoryKillSwitch, KillSwitch, SQLiteKillSwitch
-from .loops import ALL_LAYERS, ALTERNATION, NO_PROGRESS, REPEAT, LoopDetector, LoopPolicy
+from .loops import ALL_LAYERS, ALTERNATION, NO_PROGRESS, REPEAT, RETRIES, LoopDetector, LoopPolicy
 
 __all__ = [
     "ALL_LAYERS",
@@ -11,6 +11,7 @@ __all__ = [
     "GLOBAL",
     "NO_PROGRESS",
     "REPEAT",
+    "RETRIES",
     "Action",
     "Budget",
     "BudgetExceeded",

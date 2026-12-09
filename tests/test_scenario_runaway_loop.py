@@ -43,8 +43,8 @@ EXPECTED = [
     ("cross-task-loop", 75, 19_094, None, "MISSED (false negative)"),
     ("research-5-rounds", 16, 4_664, None, "passed"),
     ("retry-2-errors", 6, 1_210, None, "passed"),
-    ("retry-5-errors", 7, 317, "LOOP_REPEAT", "STOPPED (false positive)"),
-    ("review-8-rounds", 14, 5_376, "LOOP_ALTERNATION", "STOPPED (false positive)"),
+    ("retry-5-errors", 9, 1_246, None, "passed"),
+    ("review-8-rounds", 17, 6_719, None, "passed"),
 ]
 
 
@@ -75,8 +75,25 @@ def test_same_seed_same_numbers():
     assert a == b
 
 
-def test_report_mentions_the_mistakes():
+def test_good_cases_are_not_stopped_and_not_even_warned():
+    for case in s.CASES:
+        if case.kind == "good":
+            r = s.run_case(case, guarded=True)
+            assert (r.completed, r.flags) == (True, 0), case.name
+
+
+def test_report_shows_the_remaining_mistakes_and_the_counts():
     text = s.report()
     assert "MISSED (false negative)" in text
-    assert "STOPPED (false positive)" in text
-    assert "Loop cases caught by a loop layer: 3/5. Good cases wrongly stopped: 2/4." in text
+    assert "caught late by backstop" in text
+    assert "Loop cases caught by a loop layer: 3/5. Good cases wrongly stopped: 0/4." in text
+
+
+def test_probe_endless_retries_is_stopped_by_the_retries_layer():
+    r = s.run(s.endless_retries, guarded=True, case="probe")
+    assert (r.steps, r.stopped_by) == (12, "LOOP_RETRIES")
+
+
+def test_probe_endless_review_is_only_stopped_by_the_handoff_cap():
+    r = s.run(s.endless_review, guarded=True, case="probe")
+    assert (r.steps, r.tokens, r.stopped_by) == (62, 37_138, "LOOP_HANDOFFS")

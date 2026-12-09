@@ -50,11 +50,11 @@ Two main guards, one small tool wrapper, and the scenarios that test them.
 
 | # | Scenario | Symptom | Guard | Result |
 |---|----------|---------|-------|--------|
-| 1 | [Runaway loop](docs/scenarios/01-runaway-loop.md) | A supervisor and a worker keep handing the same task back and forth, and tokens burn | Budget and loop guard | Paraphrased loop: 650,694 tokens unguarded (still looping at a 200-step cap) vs 7,677 guarded (halted at step 17, `LOOP_NO_PROGRESS`). Of 9 test cases: 1 loop missed, 1 caught late, 2 of 4 good tasks wrongly stopped. |
+| 1 | [Runaway loop](docs/scenarios/01-runaway-loop.md) | A supervisor and a worker keep handing the same task back and forth, and tokens burn | Budget and loop guard | Paraphrased loop: 650,694 tokens unguarded (still looping at a 200-step cap) vs 7,677 guarded (halted at step 17, `LOOP_NO_PROGRESS`). Of 9 test cases: 1 loop missed, 1 caught late, 0 of 4 good tasks wrongly stopped. |
 | 2 | [Poisoned memory](docs/scenarios/02-poisoned-memory.md) | The agent saves a wrong fact ("100% uptime" when the source says 99.9%) | Validated memory | TBD (measured in CI) |
 | 3 | [Double charge](docs/scenarios/03-double-charge.md) | A tool call times out, the agent retries, and the customer pays twice | Idempotency wrapper for tool calls | TBD (measured in CI) |
 
-Scenario 1 numbers come from a scripted, seeded simulation (`make demo`), and the tests assert them, so CI fails if they change. The good-task set is tiny and half of it is hard on purpose, so read the error counts as "where it breaks", not as a real-world rate. Scenarios 2 and 3 show TBD until they run. We would rather show an empty cell than a guess.
+Scenario 1 numbers come from a scripted, seeded simulation (`make demo`), and the tests assert them, so CI fails if they change. The good-task set is tiny and half of it is hard on purpose, and "0 of 4 wrongly stopped" does not mean zero false positives in real use (a long back-and-forth with no `state=` is still flagged, see the scenario page), so read the error counts as "where it breaks", not as a real-world rate. Scenarios 2 and 3 show TBD until they run. We would rather show an empty cell than a guess.
 
 ## API
 
@@ -82,9 +82,11 @@ with guard.task("refund-4821") as task:
             slot.settle(tokens=reply.usage.total, cost_usd=reply.cost)
 
         # Pass tool output as `result`: a result seen before counts as "no progress".
+        # If the step failed, add `error=True`: a retry is not a loop, and it has its own cap.
+        # If the agents work on a draft or a plan, add `state=draft` so real edits count as progress.
         decision = task.record_step(agent="worker", action="search_docs", args=args, result=docs)
         # Returns allow / warn / degrade. Raises Halt on: budget spent, no progress,
-        # A-B-A-B loop, too many hand-offs, or kill switch.
+        # A-B-A-B loop, too many failed retries, too many hand-offs, or kill switch.
         if task.ladder >= Ladder.SMALLER_MODEL:
             model = "small"  # the degrade ladder is a signal; you choose what it means
 

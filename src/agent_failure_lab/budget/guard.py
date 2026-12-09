@@ -190,11 +190,16 @@ class Task:
         *,
         result: Any = _MISSING,
         progress: bool | None = None,
+        error: bool = False,
+        state: Any = None,
     ) -> Decision:
         """Record one model or tool step after it ran. Returns a Decision or raises Halt.
 
         `result` is the step's output (tool results are the usual progress signal).
         Pass `progress=True/False` to say yourself whether the step moved the task forward.
+        Pass `error=True` when the step failed: a retry is not a loop, and a failing step
+        is limited by `LoopPolicy.max_consecutive_errors` instead. Pass `state=` (a draft,
+        a plan, a work list) so a changing work product counts as progress.
         """
         with self._lock:
             self._check_live()
@@ -221,6 +226,8 @@ class Task:
                 has_result=result is not _MISSING,
                 result=None if result is _MISSING else result,
                 progress=progress,
+                error=error,
+                state=state,
             )
             policy = self.guard.loop_policy
             if flags:

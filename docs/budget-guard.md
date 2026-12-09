@@ -70,9 +70,11 @@ One check is not enough, because loops come in different shapes. The guard uses 
 
 **Layer 2: no progress.** Track a "progress signal" over a sliding window of steps. Examples: new tool results that were not seen before, new items added to a work list, a state field that changed, or a new draft that differs from the last one. If `no_progress_after` (3) steps in a row bring no progress, flag it. This catches loops where the agent rephrases the same query. The default signal is "a result we have not seen before": pass `result=` to `record_step` for tool calls. Steps without a result (most model calls) are neutral. Callers can pass `progress=True/False` to define progress themselves.
 
-**Layer 3: alternation.** Watch the sequence of (agent, action) pairs for repeating cycles such as A-B-A-B or A-B-C-A-B-C. If a cycle of length 2 to `max_cycle_len` (4) repeats `alternation_repeats` (6) times, flag it. This is the supervisor-worker pattern. It works even when the content differs each turn. The cost is that it also flags honest back-and-forth that runs long (see the false positives in scenario 1).
+**Layer 3: alternation.** Watch the sequence of (agent, action) pairs for repeating cycles such as A-B-A-B or A-B-C-A-B-C. If a cycle of length 2 to `max_cycle_len` (4) repeats `alternation_repeats` (6) times, flag it. This is the supervisor-worker pattern. It works even when the content differs each turn. It only sees the shape, so a long exchange that is really making progress looks the same, unless you tell the guard about the work product: when a step passes a `state=` that has not been seen before (a new draft, a new plan), or `progress=True`, the guard forgets the cycle it was tracking. Without that signal, honest back-and-forth that runs longer than `alternation_repeats` rounds is still flagged.
 
-**Layer 4: hand-off count.** Cap total hand-offs (`max_handoffs`). This is a blunt backstop for anything the other layers miss. It halts at once, without the warn step.
+**Layer 4: failed retries.** Pass `error=True` to `record_step` when a step failed (a timeout, an error result, an exception you caught). A retry is expected to look the same as the last attempt, so a failed step does not count as a repeat, as "no progress", or as part of a cycle. Instead, each (agent, action) pair gets a retry allowance: if it fails more than `max_consecutive_errors` (8) times in a row, flag it as `LOOP_RETRIES`. A success of that same pair resets the count. The arguments are not part of the key, so a loop that changes the query on every failed call is still caught. If you never pass `error=True`, nothing changes: failures are treated like any other step.
+
+**Layer 5: hand-off count.** Cap total hand-offs (`max_handoffs`). This is a blunt backstop for anything the other layers miss. It halts at once, without the warn step. It is also the only thing that stops a loop that keeps changing `state=` on purpose or by accident, for example a draft that is reworded every round and never accepted.
 
 When a layer flags, the guard does not always halt at once. The default is:
 
@@ -80,7 +82,7 @@ When a layer flags, the guard does not always halt at once. The default is:
 2. Second flag: go one step down the degrade ladder.
 3. Third flag: halt.
 
-Each step that raises at least one flag counts as one strike. Strikes do not reset when progress comes back. This is conservative, and it causes the `retry-5-errors` false positive in scenario 1. The thresholds are in `LoopPolicy` (`warn_at`, `degrade_at`, `halt_at`).
+Each step that raises at least one flag counts as one strike. Strikes do not reset when progress comes back. This is conservative. The thresholds are in `LoopPolicy` (`warn_at`, `degrade_at`, `halt_at`).
 
 ## Degrade ladder
 
@@ -107,7 +109,7 @@ State lives in memory (`InMemoryKillSwitch`) or in SQLite (`SQLiteKillSwitch`), 
 
 `record_step` returns a `Decision`: `allow`, `warn`, or `degrade`, with the current ladder level. A halt is raised as an exception (`BudgetExceeded`, `LoopDetected`, or `Killed`, all subclasses of `Halt`), and the exception carries the `Decision`. The reason is a stable code plus a readable message, for example `LOOP_ALTERNATION: cycle [supervisor:delegate -> worker:search_docs -> worker:report] repeated 6x`. Every decision is kept in `task.decisions` and passed to the optional `on_decision` callback, so a halted run can be explained afterwards.
 
-Codes: `BUDGET_TOKENS`, `BUDGET_COST`, `BUDGET_STEPS`, `BUDGET_TIME`, `BUDGET_DEPTH`, `BUDGET_RATIO` (degrade only), `LOOP_REPEAT`, `LOOP_NO_PROGRESS`, `LOOP_ALTERNATION`, `LOOP_HANDOFFS`, `KILLED`.
+Codes: `BUDGET_TOKENS`, `BUDGET_COST`, `BUDGET_STEPS`, `BUDGET_TIME`, `BUDGET_DEPTH`, `BUDGET_RATIO` (degrade only), `LOOP_REPEAT`, `LOOP_NO_PROGRESS`, `LOOP_ALTERNATION`, `LOOP_RETRIES`, `LOOP_HANDOFFS`, `KILLED`.
 
 ## Known limits
 
@@ -116,7 +118,8 @@ We want to be clear about these.
 - **Token counts are estimates before a call.** Reserve uses an upper bound, so it is safe but loose. Tight bounds need a tokenizer for the model in use.
 - **Cost depends on a price table.** If prices change and the table is old, cost limits are off. Token and step limits do not have this problem.
 - **Reserve is conservative.** Large reservations can block parallel calls that would have fit. This is a trade of throughput for safety.
-- **Progress detection is a heuristic.** "No progress" can be wrong. A slow but legitimate task can look stuck (false positive). A loop that always produces a new random detail can look busy (false negative).
+- **Progress detection is a heuristic.** "No progress" can be wrong. A slow but legitimate task can look stuck (false positive). A loop that always produces a new random detail can look busy (false negative). The same goes for `state=`: if the snapshot you pass contains a timestamp or a request id, every step looks new, so pass only the part that is the real work product.
+- **Retries and state are only as good as what you pass.** The guard cannot tell by itself that a result is an error or that a draft really improved. If you do not pass `error=True` or `state=`, a retry loop looks like a repeat and a long review looks like a cycle, and the guard can stop a task that was fine.
 - **The kill switch does not interrupt running calls.** Use call timeouts for that.
 - **Budget state is per process.** Until the SQLite or Redis store lands, two processes working on one task do not share a budget.
 - **The guard only sees what you tell it.** If a tool call or an agent bypasses the orchestrator, the guard does not see it.

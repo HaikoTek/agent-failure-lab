@@ -88,7 +88,7 @@ The demo runs nine cases with the default guard. Four are good tasks that should
 
 ```
 Case               Kind  Tokens unguarded  Tokens guarded  Steps  Guarded outcome            First flag                  Verdict
------------------  ----  ----------------  --------------  -----  -------------------------  --------------------------  ------------------------
+-----------------  ----  ----------------  --------------  -----  -------------------------  --------------------------  -----------------------
 exact-loop         loop  601,679           4,543           12     halted (LOOP_REPEAT)       step 10 (LOOP_REPEAT)       caught
 paraphrased-loop   loop  650,694           7,677           17     halted (LOOP_NO_PROGRESS)  step 11 (LOOP_NO_PROGRESS)  caught
 noisy-loop         loop  708,180           10,413          20     halted (LOOP_ALTERNATION)  step 18 (LOOP_ALTERNATION)  caught
@@ -96,25 +96,37 @@ long-cycle-loop    loop  651,738           74,084          62     halted (LOOP_H
 cross-task-loop    loop  19,094            19,094          75     not stopped                -                           MISSED (false negative)
 research-5-rounds  good  4,664             4,664           16     completed                  -                           passed
 retry-2-errors     good  1,210             1,210           6      completed                  -                           passed
-retry-5-errors     good  1,246             317             7      halted (LOOP_REPEAT)       step 5 (LOOP_REPEAT)        STOPPED (false positive)
-review-8-rounds    good  6,719             5,376           14     halted (LOOP_ALTERNATION)  step 12 (LOOP_ALTERNATION)  STOPPED (false positive)
+retry-5-errors     good  1,246             1,246           9      completed                  -                           passed
+review-8-rounds    good  6,719             6,719           17     completed                  -                           passed
 
-Loop cases caught by a loop layer: 3/5. Good cases wrongly stopped: 2/4.
+Loop cases caught by a loop layer: 3/5. Good cases wrongly stopped: 0/4.
 ```
 
-Read the last line with care. This is a tiny, hand-picked set, half of it built to be hard. It is not a real-world catch rate or false positive rate. It shows where each layer breaks.
+Read the last line with care. This is a tiny, hand-picked set, half of it built to be hard. It is not a real-world catch rate or false positive rate. It shows where each layer breaks. Zero wrong stops here means these four cases pass, not that the guard never stops good work.
 
-**False positives (guard stopped a task that was fine):**
+**False positives that were fixed (and how):**
 
-- `retry-5-errors`: the search times out five times and works on the sixth try. The repeat and no-progress layers both see the same call and the same error again and again. The guard halts at step 7, right after the call that finally worked. Strikes do not reset when progress comes back. That is a deliberate, conservative choice, and this case shows its cost.
-- `review-8-rounds`: an author and a reviewer need eight rounds to agree. The alternation layer only looks at the shape (author, reviewer, author, reviewer) and not the content, so it halts at step 14. Any honest back-and-forth that runs longer than `alternation_repeats` (6) rounds will be flagged.
-- Passed, as it should: `research-5-rounds` (five different questions with new documents each time) and `retry-2-errors`. Note that a research task with six or more rounds of the same supervisor-worker shape would hit the alternation layer too.
+The first version of the guard stopped two of the four good tasks. Both had the same cause: the guard judged the *shape* of the steps and ignored what the steps did.
+
+- `retry-5-errors` (the search times out five times and works on the sixth try). The repeat layer counted the sixth identical call as a loop, because a retry is by definition the same call again. It halted at step 7, right after the call that finally worked. Now the step is marked `error=True`. A failed step is not a repeat, not "no progress", and not part of a cycle. It has its own allowance instead: `max_consecutive_errors` (8) failures in a row for the same agent and action.
+- `review-8-rounds` (an author and a reviewer need eight rounds to agree). The alternation layer saw author, reviewer, author, reviewer and flagged it on round 6, even though every draft was different. Now the author step passes `state=draft`. A draft that has not been seen before counts as progress and the layer forgets the cycle it was tracking.
+
+Both fixes need the caller to say something (`error=True`, `state=`). The guard cannot know that a result is an error or that a draft got better. The demo scenario passes both. If your code does not, you get the old behavior for those steps.
+
+**What is still wrong with these fixes:**
+
+- A good exchange with no `state=` and no `progress=` is still flagged once it runs longer than `alternation_repeats` (6) rounds. `research-5-rounds` passes only because it has five rounds. A research task with six or more rounds of the same supervisor-worker shape would be flagged unless it reports progress. There is a test that pins this down.
+- A bad loop can hide behind `state=`. the tests include a probe where author and reviewer never agree and every draft is reworded. The state changes each round, so the alternation layer stays quiet by design. Only the hand-off cap stops it: step 62 and 37,138 tokens, against 17 steps for the paraphrased loop. If the snapshot you pass contains a timestamp, it will look like progress every time.
+- A bad loop of pure failures is still stopped, but later than before. With `error=True` and nothing else going on, the retries layer needs 9 failures to flag and 11 to halt (probe: 12 steps in total, including the first delegate step). That is the price of allowing 8 retries.
+- Passing the wrong `error=True` (marking a step as failed when it just returned something useless) turns off the repeat and no-progress layers for that step. Keep it for real failures.
+
+**Passed, as it should:** `research-5-rounds` (five different questions with new documents each time), `retry-2-errors`, and the two fixed cases above, with no warnings.
 
 **False negatives (guard missed or was late on a real loop):**
 
 - `noisy-loop`: the search API stamps every result with a timestamp and request id. The no-progress layer thinks every result is new, so it never fires. The alternation layer still catches it at step 20.
 - `long-cycle-loop`: five agents pass the job around. The cycle (5 steps) is longer than the alternation window (`max_cycle_len=4`), the text is paraphrased, and results are noisy, so layers 1-3 all miss. Only the blunt hand-off cap stops it, at step 62 and 74,084 tokens (about 10 times the tokens of the paraphrased loop).
-- `cross-task-loop`: the orchestrator gives up and restarts the request as a new task, 25 times. Each task is three steps and looks fine. Per-task limits cannot see this at all. Nothing stopped it.
+- `cross-task-loop`: the orchestrator gives up and restarts the request as a new task, 25 times. Each task is three steps and looks fine. Per-task limits cannot see this at all. Nothing stopped it. This is a known gap, not something this version tries to fix.
 
 Each of these cases has a test that asserts its outcome.
 
@@ -123,7 +135,8 @@ Each of these cases has a test that asserts its outcome.
 - The fake LLM is scripted. Real models loop in messier ways, and a real model may react to the warning note. Months 2-3 of the [roadmap](../roadmap.md) add replay of anonymized real traces for this reason.
 - Token counts are estimates (about 4 characters per token). Prices are made up.
 - It measures how fast the guard reacts. It does not measure whether the final answer was good.
-- The thresholds (3 repeats, 3 no-progress steps, 6 cycle repeats, 3 strikes) are first guesses, not tuned on real data.
+- The thresholds (3 repeats, 3 no-progress steps, 6 cycle repeats, 8 retries, 3 strikes) are first guesses, not tuned on real data.
+- The good cases that were fixed (`retry-5-errors`, `review-8-rounds`) were the ones that exposed the problem. We fixed the cause, not the thresholds, but a fix tested on the case that found the bug is weaker evidence than a fix tested on traces nobody has seen yet. That is what the real-trace replay on the roadmap is for.
 
 ## How to run
 

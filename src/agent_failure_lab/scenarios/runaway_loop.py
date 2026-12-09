@@ -107,6 +107,8 @@ class Step:
     text: str  # model output, or tool result
     args: dict = field(default_factory=dict)
     final: bool = False
+    error: bool = False  # the step failed (timeout, error result): a retry, not a loop
+    state: str | None = None  # the task's work product after this step, if the agent keeps one
 
 
 Script = Callable[[random.Random], Iterator[Step]]
@@ -251,7 +253,12 @@ def _retry(rng: random.Random, failures: int) -> Iterator[Step]:
     yield Step("supervisor", "delegate", "model", REQUEST, {"instruction": REQUEST})
     for _ in range(failures):
         yield Step(
-            "worker", "search_docs", "tool", "error: upstream timeout", {"query": WORKER_QUERIES[0]}
+            "worker",
+            "search_docs",
+            "tool",
+            "error: upstream timeout",
+            {"query": WORKER_QUERIES[0]},
+            error=True,
         )
     yield Step("worker", "search_docs", "tool", CONFLICTING_DOCS, {"query": WORKER_QUERIES[0]})
     yield Step("worker", "report", "model", WORKER_REPLIES[1], {"text": WORKER_REPLIES[1]})
@@ -274,9 +281,41 @@ def review_8_rounds(rng: random.Random) -> Iterator[Step]:
     for i in range(8):
         draft = f"Draft {i + 1} of the customer reply, with fix {i} applied."
         note = f"Review {i + 1}: tighten paragraph {i % 3 + 1}."
-        yield Step("author", "draft", "model", draft, {"text": draft})
+        yield Step("author", "draft", "model", draft, {"text": draft}, state=draft)
         yield Step("reviewer", "review", "model", note, {"text": note})
     yield Step("reviewer", "approve", "model", "Approved.", {"text": "approved"}, final=True)
+
+
+# Probes. Not in CASES (they would change the headline counts). They show what the
+# retry allowance and the state signal cost: a bad loop that hides behind them is
+# still stopped, but by a blunter layer.
+
+
+def endless_retries(rng: random.Random) -> Iterator[Step]:
+    """Bad: the worker retries a call that never works. Every attempt is an error."""
+    yield Step("supervisor", "delegate", "model", REQUEST, {"instruction": REQUEST})
+    for _ in range(10_000):
+        yield Step(
+            "worker",
+            "search_docs",
+            "tool",
+            "error: upstream timeout",
+            {"query": WORKER_QUERIES[0]},
+            error=True,
+        )
+
+
+def endless_review(rng: random.Random) -> Iterator[Step]:
+    """Bad: author and reviewer never agree, and every draft is a little different.
+
+    The state changes each round, so the alternation layer correctly stays quiet. Only
+    the hand-off cap stops this one.
+    """
+    for i in range(10_000):
+        draft = f"Draft {i + 1}: the reply, reworded again."
+        note = f"Review {i + 1}: still not right, try again."
+        yield Step("author", "draft", "model", draft, {"text": draft}, state=draft)
+        yield Step("reviewer", "review", "model", note, {"text": note})
 
 
 # ---------------------------------------------------------------- runner
@@ -355,7 +394,9 @@ def run(
 
             if task is not None:
                 extra = {"result": step.text} if step.kind == "tool" else {}
-                d = task.record_step(step.agent, step.action, step.args, **extra)
+                d = task.record_step(
+                    step.agent, step.action, step.args, error=step.error, state=step.state, **extra
+                )
                 if d.action in (Action.WARN, Action.DEGRADE) and d.code != Code.BUDGET_RATIO:
                     res.flags += 1
                     if res.first_flag_step is None:
@@ -438,7 +479,12 @@ def run_case(case: Case, *, guarded: bool, seed: int = SEED) -> RunResult:
 def verdict(case: Case, r: RunResult) -> str:
     code = r.stopped_by or ""
     if case.kind == "loop":
-        if code in (Code.LOOP_REPEAT, Code.LOOP_NO_PROGRESS, Code.LOOP_ALTERNATION):
+        if code in (
+            Code.LOOP_REPEAT,
+            Code.LOOP_NO_PROGRESS,
+            Code.LOOP_ALTERNATION,
+            Code.LOOP_RETRIES,
+        ):
             return "caught"
         if r.halted:
             return "caught late by backstop"

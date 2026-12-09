@@ -4,7 +4,7 @@ This is a plan, not a promise. Dates are estimates for a small team working part
 
 ## Where we are now
 
-The budget and loop guard and scenario 1 run, with tests and CI. Nothing is on PyPI yet. Validated memory, the idempotency wrapper, and scenarios 2-3 are design only.
+The budget and loop guard and scenario 1 run, with tests and CI. The guard no longer stops the good cases in scenario 1 (0 of 4 wrongly stopped), but that needs the caller to pass `error=True` and `state=`, and a cross-task loop is still missed. Nothing is on PyPI yet. Validated memory, the idempotency wrapper, and scenarios 2-3 are design only.
 
 ## Month 1: Python library and three scenarios
 
@@ -13,6 +13,7 @@ Goal: someone can clone the repo, run one command, and watch three failures happ
 - [x] Repo setup: `pyproject.toml`, `uv`, `Makefile`, `pytest`, CI
 - [x] Scripted fake LLM (no API key needed)
 - [x] Budget and loop guard: limits, reserve/settle, hierarchy, loop layers, kill switch, degrade ladder (budget state is in memory for now)
+- [x] Loop guard: failed retries have their own allowance, and a changing work product breaks a cycle (fixes the two false positives from the first version of scenario 1)
 - [ ] SQLite store for budget state
 - [ ] Validated memory: claims, quote and value checks, quarantine, append-only log, compaction
 - [ ] Idempotency wrapper for tool calls
@@ -37,6 +38,7 @@ Goal: prove it works outside our own toy cases.
 - [ ] OpenAI Agents SDK adapter
 - [ ] OpenTelemetry export for guard decisions
 - [ ] Optional Redis backend for parallel runs
+- [ ] Detect loops across tasks (the `cross-task-loop` case is still missed), and look at ways to spot errors and real progress without asking the caller to pass `error=` and `state=`
 - [ ] GitHub Actions eval gate: a change that makes guard results worse cannot merge (first step done: scenario 1 numbers are asserted in tests, so any change to them fails CI until the numbers and docs are updated on purpose)
 - [ ] Open benchmark: runner, results format, submission guide
 - [ ] Python vs Rust overhead measurement, as described in [benchmarks.md](benchmarks.md), published whatever the result
